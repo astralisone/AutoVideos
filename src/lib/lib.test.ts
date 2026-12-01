@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { parseDrop } from "./ingest";
 import { classifyError, errorHint, healthWarning, hostOf } from "./hints";
-import { BUILTIN_PROVIDERS, DEFAULT_SETTINGS, isAdultItem, mergeProviders } from "./providers";
+import { BUILTIN_PROVIDERS, DEFAULT_SETTINGS, isAdultItem, mergeProviders, migrateProviders, STATE_VERSION } from "./providers";
 import { decodeShare, encodeShare, isShareLink, SHARE_PREFIX } from "./share";
 import { isItemDrag, ITEM_DRAG_TYPE, moveItem } from "./reorder";
-import { seedQueries } from "./smart";
+import { seedQueries, termQueries } from "./smart";
 import type { Item } from "./types";
 
 const dt = (m: Record<string, string>) => ({ getData: (t: string) => m[t] ?? "", files: [] as File[] });
@@ -147,5 +147,30 @@ describe("share links", () => {
     const out = await decodeShare(link);
     expect(out.items.map((i) => i.origin)).toEqual(["https://ok.example/v"]);
     expect(out.skipped).toBe(2);
+  });
+});
+
+describe("default sources", () => {
+  it("ships tranny.one and XNXX on and YouTube off", () => {
+    expect(BUILTIN_PROVIDERS.filter((p) => p.enabled).map((p) => p.id)).toEqual(["tranny-one", "xnxx"]);
+    expect(BUILTIN_PROVIDERS.find((p) => p.id === "youtube")?.enabled).toBe(false);
+  });
+  it("migrates old saved state once: YouTube off, defaults on, builtin order", () => {
+    const old = [
+      { id: "youtube", name: "YouTube", kind: "ytsearch" as const, adult: false, enabled: true },
+      { id: "xnxx", name: "XNXX", kind: "scrape" as const, adult: true, enabled: false },
+    ];
+    const m = migrateProviders(old, undefined);
+    expect(m.map((p) => p.id)).toEqual(["tranny-one", "xnxx", "youtube"]);
+    expect(Object.fromEntries(m.map((p) => [p.id, p.enabled]))).toEqual({ "tranny-one": true, xnxx: true, youtube: false });
+    const again = migrateProviders(m.map((p) => (p.id === "youtube" ? { ...p, enabled: true } : p)), STATE_VERSION);
+    expect(again.find((p) => p.id === "youtube")?.enabled).toBe(true);
+  });
+});
+
+describe("termQueries", () => {
+  it("tries all pinned terms together, then each alone", () => {
+    expect(termQueries(["Street Food", " osaka ", "osaka"])).toEqual(["street food osaka", "street food", "osaka"]);
+    expect(termQueries(["", "  "])).toEqual([]);
   });
 });

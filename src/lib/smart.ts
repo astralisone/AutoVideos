@@ -27,6 +27,12 @@ export function queriesFor(i: Item): string[] {
   return [...new Set(tiers)].filter(Boolean);
 }
 
+/** Queries for user-pinned terms: all together first, then each on its own so one dud term can't block the rest. */
+export function termQueries(terms: string[]): string[] {
+  const uniq = [...new Set(terms.map((t) => t.trim().toLowerCase()).filter(Boolean))];
+  return [...new Set([uniq.slice(0, 5).join(" "), ...uniq])].filter(Boolean);
+}
+
 export interface Seed {
   item: Item;
   queries: string[];

@@ -17,6 +17,8 @@ export interface Item {
   error?: string;
   /** True when added by the auto-pull engine rather than the user. */
   auto?: boolean;
+  /** What auto-pull learned this from: the seed video's title, or "pinned: <term>". */
+  why?: string;
   provider?: string;
 }
 
@@ -41,6 +43,8 @@ export interface Settings {
   pullBatch: number;
   /** Browser whose logged-in session yt-dlp may use (any site). Off when unset. */
   cookieBrowser?: string;
+  /** Search terms the user pinned; auto-pull searches these before it falls back to the last video. */
+  pinnedTerms?: string[];
 }
 
 /** A named snapshot of the playlist (local files included; they stay on this machine). */
@@ -52,6 +56,8 @@ export interface SavedPlaylist {
 }
 
 export interface AppState {
+  /** Saved-state schema version, see STATE_VERSION. */
+  version?: number;
   items: Item[];
   saved?: SavedPlaylist[];
   currentId?: string;

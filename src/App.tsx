@@ -4,12 +4,13 @@ import { Player } from "./Player";
 import { classifyError, errorHint, healthWarning, hostOf } from "./lib/hints";
 import { parseDrop, titleFromOrigin, type Dropped } from "./lib/ingest";
 import { ITEM_DRAG_TYPE, isItemDrag, moveItem } from "./lib/reorder";
-import { seedQueries, sha256 } from "./lib/smart";
-import { BUILTIN_PROVIDERS, DEFAULT_SETTINGS, isAdultItem, mergeProviders } from "./lib/providers";
+import { seedQueries, sha256, termQueries } from "./lib/smart";
+import { BUILTIN_PROVIDERS, DEFAULT_SETTINGS, STATE_VERSION, isAdultItem, migrateProviders } from "./lib/providers";
 import { decodeShare, encodeShare, isShareLink } from "./lib/share";
-import type { AppState, Item, SavedPlaylist } from "./lib/types";
+import type { AppState, Candidate, Item, Provider, SavedPlaylist, Settings } from "./lib/types";
 
 const DEFAULT_STATE: AppState = {
+  version: STATE_VERSION,
   items: [],
   providers: BUILTIN_PROVIDERS,
   settings: DEFAULT_SETTINGS,
@@ -17,6 +18,35 @@ const DEFAULT_STATE: AppState = {
 
 /** Same video regardless of tracking tokens in the query string. */
 const urlKey = (u: string) => u.split(/[?#]/)[0].replace(/^https?:\/\/(www\.)?/, "");
+
+const toItems = (candidates: Candidate[], known: Set<string>, adultEnabled: boolean, auto: boolean, why?: string): Item[] =>
+  candidates
+    .filter((h) => !known.has(urlKey(h.url)) && (adultEnabled || !h.adult))
+    .map((h) => ({
+      id: crypto.randomUUID(),
+      title: h.title,
+      origin: h.url,
+      kind: "page" as const,
+      thumb: h.thumbnail,
+      duration: h.duration,
+      tags: h.tags,
+      rating: h.adult ? ("adult" as const) : ("sfw" as const),
+      status: "queued" as const,
+      auto,
+      why,
+      provider: h.provider,
+    }));
+
+/** Why nothing can be searched, in words that say what to switch on. */
+function noProviders(providers: Provider[], settings: Settings): string {
+  const adultOn = providers.filter((p) => p.enabled && p.adult);
+  if (!settings.adultEnabled && adultOn.length)
+    return `Your sources (${adultOn.map((p) => p.name).join(", ")}) are adult sources. Turn on Adult content (18+) in settings to search them.`;
+  return "No sources are switched on. Turn some on in settings.";
+}
+
+const fmtDur = (s?: number) =>
+  s && Number.isFinite(s) ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "";
 
 const STREAM_TTL_MS = 8 * 60_000;
 const uid = () => crypto.randomUUID();
@@ -32,9 +62,14 @@ export function App() {
   const [dropAt, setDropAt] = useState<{ id: string; after: boolean }>();
   const [showSettings, setShowSettings] = useState(false);
   const [showPlaylists, setShowPlaylists] = useState(false);
+  const [searchText, setSearchText] = useState("");
+  const [searching, setSearching] = useState(false);
   const [loading, setLoading] = useState<{ id: string; title: string; step: "resolving" | "buffering" }>();
   const hoverTimer = useRef<number>();
   const pulling = useRef(false);
+  const [pullBusy, setPullBusy] = useState(false);
+  /** Per-source result of the last auto-pull, for the card under the list. */
+  const [lastPull, setLastPull] = useState<{ name: string; n: number }[]>();
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -52,7 +87,8 @@ export function App() {
             ...DEFAULT_STATE,
             ...s,
             items: s.items.filter((i) => i.kind !== "blob"),
-            providers: mergeProviders(s.providers),
+            providers: migrateProviders(s.providers, s.version),
+            version: STATE_VERSION,
             settings: { ...DEFAULT_SETTINGS, ...s.settings },
           }),
       )
@@ -189,64 +225,97 @@ export function App() {
     if (pulling.current) return 0;
     const active = providers.filter((p) => p.enabled && (settings.adultEnabled || !p.adult));
     if (active.length === 0) {
-      setNotice("Auto-pull: no enabled providers.");
+      setNotice(noProviders(providers, settings));
       return 0;
     }
-    // Seed from the last video in the list with a good title; fall back to earlier ones if nothing new turns up.
-    const seeds = seedQueries(items.filter((i) => settings.adultEnabled || !isAdultItem(i, providers)));
+    // Pinned terms first (any source), then the last videos in the list with a good title.
+    // Never cross the streams: an adult seed searches adult providers only, everything else the rest.
+    const pinned = settings.pinnedTerms ?? [];
+    const seeds: { label: string; queries: string[]; pool: Provider[]; adult?: boolean }[] = [];
+    if (pinned.length) seeds.push({ label: "your search terms", queries: termQueries(pinned), pool: active });
+    for (const sd of seedQueries(items.filter((i) => settings.adultEnabled || !isAdultItem(i, providers)))) {
+      const adult = isAdultItem(sd.item, providers);
+      seeds.push({ label: sd.item.title, queries: sd.queries, pool: active.filter((p) => p.adult === adult), adult });
+    }
     if (seeds.length === 0) {
-      setNotice("Auto-pull needs a video with a real title in the list to learn from.");
+      setNotice("Add a search term (or a video with a real title) for auto-pull to learn from.");
       return 0;
     }
     pulling.current = true;
+    setPullBusy(true);
+    setLastPull(undefined);
     const known = new Set(items.map((i) => urlKey(i.origin)));
+    const name = (l: string) => (l === "your search terms" ? "your terms" : `"${l}"`);
     try {
       const problems: string[] = [];
       for (const seed of seeds) {
-        // Never cross the streams: adult seeds search adult providers only, everything else the rest.
-        const seedAdult = isAdultItem(seed.item, providers);
-        const pool = active.filter((p) => p.adult === seedAdult);
-        if (pool.length === 0) {
-          problems.push(`no enabled ${seedAdult ? "adult" : "non-adult"} providers for "${seed.item.title}"`);
+        if (seed.pool.length === 0) {
+          problems.push(`no enabled ${seed.adult ? "adult" : "non-adult"} sources for "${seed.label}"`);
           continue;
         }
         for (const query of seed.queries) {
-          setNotice(`Searching "${query}" (from "${seed.item.title}")…`);
-          const { candidates, warnings } = await discover(query, pool, settings.pullBatch, settings.cookieBrowser);
+          setNotice(`Searching "${query}" (from ${name(seed.label)})…`);
+          const { candidates, warnings } = await discover(query, seed.pool, settings.pullBatch, settings.cookieBrowser);
           problems.push(...warnings);
-          const fresh: Item[] = candidates
-            .filter((h) => !known.has(urlKey(h.url)) && (settings.adultEnabled || !h.adult))
-            .map((h) => ({
-              id: uid(),
-              title: h.title,
-              origin: h.url,
-              kind: "page" as const,
-              thumb: h.thumbnail,
-              duration: h.duration,
-              tags: h.tags,
-              rating: h.adult ? ("adult" as const) : ("sfw" as const),
-              status: "queued" as const,
-              auto: true,
-              provider: h.provider,
-            }));
+          const why = seed.label === "your search terms" ? `pinned: ${query}` : seed.label;
+          const fresh = toItems(candidates, known, settings.adultEnabled, true, why);
           if (fresh.length) {
+            setLastPull(seed.pool.map((p) => ({ name: p.name, n: fresh.filter((f) => f.provider === p.name).length })));
             setState((s) => ({ ...s, items: [...s.items, ...fresh] }));
             setNotice(
-              `Auto-queued ${fresh.length} like "${seed.item.title}" (searched "${query}").${problems.length ? ` Skipped: ${[...new Set(problems)].join("; ")}` : ""}`,
+              `Auto-queued ${fresh.length} like ${name(seed.label)} (searched "${query}").${problems.length ? ` Skipped: ${[...new Set(problems)].join("; ")}` : ""}`,
             );
             return fresh.length;
           }
         }
       }
-      setNotice(`No new results like "${seeds[0].item.title}". ${[...new Set(problems)].join("; ")}`.trim());
+      setNotice(`No new results like ${name(seeds[0].label)}. ${[...new Set(problems)].join("; ")}`.trim());
       return 0;
     } catch (e) {
       setNotice(`Auto-pull failed: ${errText(e)}`);
       return 0;
     } finally {
       pulling.current = false;
+      setPullBusy(false);
     }
   }, []);
+
+  /** One-off search typed by the user: any enabled source, results are the user's own picks (not auto-programmed). */
+  const searchNow = useCallback(async (raw: string) => {
+    const query = raw.trim();
+    const { items, providers, settings } = stateRef.current;
+    if (!query || pulling.current) return;
+    const pool = providers.filter((p) => p.enabled && (settings.adultEnabled || !p.adult));
+    if (pool.length === 0) return setNotice(noProviders(providers, settings));
+    pulling.current = true;
+    setSearching(true);
+    setNotice(`Searching "${query}"…`);
+    try {
+      const { candidates, warnings } = await discover(query, pool, settings.pullBatch, settings.cookieBrowser);
+      const fresh = toItems(candidates, new Set(items.map((i) => urlKey(i.origin))), settings.adultEnabled, false);
+      if (fresh.length) setState((s) => ({ ...s, items: [...s.items, ...fresh] }));
+      setSearchText("");
+      setNotice(
+        fresh.length
+          ? `Added ${fresh.length} for "${query}".${warnings.length ? ` Skipped: ${[...new Set(warnings)].join("; ")}` : ""}`
+          : `No new results for "${query}". ${[...new Set(warnings)].join("; ")}`.trim(),
+      );
+    } catch (e) {
+      setNotice(`Search failed: ${errText(e)}`);
+    } finally {
+      pulling.current = false;
+      setSearching(false);
+    }
+  }, []);
+
+  const addTerm = (raw: string) => {
+    const t = raw.trim().toLowerCase();
+    if (!t) return;
+    setState((s) => ({ ...s, settings: { ...s.settings, pinnedTerms: [...new Set([...(s.settings.pinnedTerms ?? []), t])] } }));
+    setNotice(`Auto-pull will search "${t}" first.`);
+  };
+  const removeTerm = (t: string) =>
+    setState((s) => ({ ...s, settings: { ...s.settings, pinnedTerms: (s.settings.pinnedTerms ?? []).filter((x) => x !== t) } }));
 
   const advance = useCallback(
     async (fromId: string, outcome: "played" | "skipped" | "error") => {
@@ -405,6 +474,13 @@ export function App() {
 
   const visible = state.items.filter((i) => state.settings.adultEnabled || i.rating !== "adult");
   const hidden = state.items.length - visible.length;
+  // Same rule pull() uses: the last good-titled video seeds the next search, within its own kind of source.
+  const seedItem = seedQueries(visible, 1)[0]?.item;
+  const seedId = seedItem?.id;
+  const seedAdult = seedItem ? isAdultItem(seedItem, state.providers) : false;
+  const seedPool = state.providers.filter(
+    (p) => p.enabled && (state.settings.adultEnabled || !p.adult) && (!seedItem || p.adult === seedAdult),
+  );
 
   return (
     <div
@@ -437,29 +513,84 @@ export function App() {
           )}
           {loading && (
             <div className={`loading ${src ? "over" : ""}`} role="status" aria-live="polite">
-              <div className="spinner" />
+              <span className="bars" aria-hidden="true"><i /><i /><i /><i /><i /><i /><i /></span>
               <div className="ltitle">{loading.title}</div>
-              <small>{loading.step === "resolving" ? "Finding the video…" : "Buffering…"}</small>
+              <div className="steps">
+                <b className={loading.step === "resolving" ? "on" : "done"}>Finding the video</b>
+                <b className={loading.step === "buffering" ? "on" : ""}>Buffering</b>
+                <b>Starting</b>
+              </div>
             </div>
           )}
         </div>
         <div className="bar">
           <strong>{current?.title ?? "Nothing playing"}</strong>
-          {current && <button onClick={() => advance(current.id, "skipped")}>Skip ⏭</button>}
-          <button onClick={() => pull()}>Pull more</button>
+          {current && <button onClick={() => advance(current.id, "skipped")}>Skip</button>}
         </div>
         {health && <div className="warn">{health}</div>}
         {notice && <div className="notice" onClick={() => setNotice(undefined)}>{notice}</div>}
       </main>
 
       <aside className="side">
-        <header>
-          <h1>Playlist</h1>
-          <span>
-            <button title="Save & share" onClick={() => setShowPlaylists((v) => !v)}>💾</button>{" "}
-            <button title="Settings" onClick={() => setShowSettings((v) => !v)}>⚙</button>
-          </span>
+        <header className="top">
+          <h1 className="logo">
+            <span className="bars" aria-hidden="true"><i /><i /><i /><i /><i /><i /><i /></span>
+            AutoVideos
+          </h1>
+          <span className="spacer" />
+          <button className="ghost" title="Save and share" aria-label="Save and share" onClick={() => setShowPlaylists((v) => !v)}>Save &amp; share</button>
+          <button className="ghost" title="Settings" aria-label="Settings" onClick={() => setShowSettings((v) => !v)}>Settings</button>
         </header>
+        <div className="toggles">
+          <label className="switch">
+            <input type="checkbox" checked={state.settings.adultEnabled} onChange={toggleAdult} />
+            <span>Adult content 18+</span>
+          </label>
+          <label className="switch">
+            <input type="checkbox" checked={state.settings.autoPull} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, autoPull: e.target.checked } }))} />
+            <span>Auto-pull</span>
+          </label>
+          <span className="count" aria-live="polite">{visible.length} {visible.length === 1 ? "video" : "videos"}</span>
+        </div>
+        <form
+          className="search"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void searchNow(searchText);
+          }}
+        >
+          <input value={searchText} onChange={(e) => setSearchText(e.target.value)} placeholder="Search your sources…" aria-label="Search videos" />
+          <button type="submit" disabled={!searchText.trim() || searching}>{searching ? "Searching…" : "Search"}</button>
+          <button type="button" title="Use as an auto-pull term" disabled={!searchText.trim()} onClick={() => { addTerm(searchText); setSearchText(""); }}>Pin</button>
+        </form>
+        <section className="sources" aria-label="Sources">
+          <div className="lbl">Sources</div>
+          <div className="srow">
+            {state.providers.map((p) => {
+              const blocked = p.adult && !state.settings.adultEnabled;
+              return (
+                <label key={p.id} className={`src ${p.enabled && !blocked ? "on" : ""}`} title={blocked ? "Turn on Adult content to use this source" : undefined}>
+                  <input
+                    type="checkbox"
+                    checked={p.enabled}
+                    disabled={blocked}
+                    onChange={(e) => setState((s) => ({ ...s, providers: s.providers.map((x) => (x.id === p.id ? { ...x, enabled: e.target.checked } : x)) }))}
+                  />
+                  <span className="nm">{p.name}</span>
+                  {p.adult && <span className="mono dim">18+</span>}
+                </label>
+              );
+            })}
+            <button className="ghost" onClick={addProvider}>+ Add</button>
+          </div>
+          <div className="lbl">Pinned search terms, searched first</div>
+          <div className="chips">
+            {(state.settings.pinnedTerms ?? []).map((t) => (
+              <span key={t} className="pin">{t}<button aria-label={`Remove ${t}`} onClick={() => removeTerm(t)}>✕</button></span>
+            ))}
+            <input className="termin" placeholder="Add a term, press Enter" aria-label="Add auto-pull term" onKeyDown={(e) => { if (e.key === "Enter") { addTerm(e.currentTarget.value); e.currentTarget.value = ""; } }} />
+          </div>
+        </section>
         {showPlaylists && (
           <section className="settings">
             <button onClick={saveCurrent}>Save current playlist…</button>
@@ -482,6 +613,7 @@ export function App() {
                   <button onClick={() => loadSaved(sp, false)}>Add</button>
                   <button onClick={() => shareLink(sp.items, sp.name)}>Link</button>
                   <button
+                    aria-label={`Delete ${sp.name}`}
                     onClick={() => window.confirm(`Delete "${sp.name}"?`) && setState((s) => ({ ...s, saved: (s.saved ?? []).filter((x) => x.id !== sp.id) }))}
                   >
                     ✕
@@ -493,8 +625,6 @@ export function App() {
         )}
         {showSettings && (
           <section className="settings">
-            <label><input type="checkbox" checked={state.settings.autoPull} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, autoPull: e.target.checked } }))} /> Auto-pull when playlist ends</label>
-            <label><input type="checkbox" checked={state.settings.adultEnabled} onChange={toggleAdult} /> Adult content (18+)</label>
             <label>
               Browser login (any site)
               <select value={state.settings.cookieBrowser ?? ""} onChange={(e) => setCookieBrowser(e.target.value)}>
@@ -505,80 +635,118 @@ export function App() {
               </select>
             </label>
             <button onClick={setPin}>{state.settings.pinHash ? "Change/remove PIN" : "Set PIN"}</button>
-            <h2>Providers</h2>
-            {state.providers.map((p) => (
-              <label key={p.id}>
-                <input type="checkbox" checked={p.enabled} onChange={(e) => setState((s) => ({ ...s, providers: s.providers.map((x) => (x.id === p.id ? { ...x, enabled: e.target.checked } : x)) }))} />
-                {p.name} {p.adult && <em>adult</em>}
-              </label>
-            ))}
-            <button onClick={addProvider}>+ Add provider</button>
           </section>
         )}
-        <ol>
-          {visible.map((i) => (
-            <li
-              key={i.id}
-              draggable
-              className={`${i.status} ${i.id === state.currentId ? "current" : ""} ${i.id === dragId ? "dragged" : ""} ${dropAt?.id === i.id ? (dropAt.after ? "drop-after" : "drop-before") : ""}`}
-              onClick={() => play(i.id)}
-              onMouseEnter={() => {
-                window.clearTimeout(hoverTimer.current);
-                hoverTimer.current = window.setTimeout(() => prefetch(i), 250);
-              }}
-              onMouseLeave={() => window.clearTimeout(hoverTimer.current)}
-              onDragStart={(e) => {
-                e.dataTransfer.setData(ITEM_DRAG_TYPE, i.id);
-                e.dataTransfer.effectAllowed = "move";
-                setDragId(i.id);
-              }}
-              onDragOver={(e) => {
-                if (!isItemDrag(e.dataTransfer)) return;
-                e.preventDefault();
-                e.dataTransfer.dropEffect = "move";
-                const r = e.currentTarget.getBoundingClientRect();
-                const after = e.clientY > r.top + r.height / 2;
-                setDropAt((d) => (d?.id === i.id && d.after === after ? d : { id: i.id, after }));
-              }}
-              onDrop={(e) => {
-                if (!isItemDrag(e.dataTransfer)) return;
-                e.preventDefault();
-                e.stopPropagation();
-                const id = e.dataTransfer.getData(ITEM_DRAG_TYPE);
-                const after = dropAt?.id === i.id ? dropAt.after : false;
-                setState((s) => ({ ...s, items: moveItem(s.items, id, i.id, after) }));
-                setDragId(undefined);
-                setDropAt(undefined);
-              }}
-              onDragEnd={() => {
-                setDragId(undefined);
-                setDropAt(undefined);
-              }}
-            >
-              {i.thumb ? <img src={i.thumb} alt="" draggable={false} /> : <div className="thumb" />}
-              <div>
-                <div className="title">{i.title}</div>
-                <small>
-                  {loading?.id === i.id ? "loading…" : i.status}{i.auto ? " · auto" : ""}{i.rating === "adult" ? " · 18+" : ""}
-                </small>
-                {i.error && <div className="err">{i.error}</div>}
-                {i.error && errorHint(i.error, { host: hostOf(i.origin), cookieBrowser: state.settings.cookieBrowser }) && (
-                  <div className="hint">{errorHint(i.error, { host: hostOf(i.origin), cookieBrowser: state.settings.cookieBrowser })}</div>
-                )}
-                {i.error && i.kind === "page" && (
-                  <div className="actions" onClick={(e) => e.stopPropagation()}>
-                    {["auth", "noformats"].includes(classifyError(i.error)) && (
-                      <button onClick={() => openExternal(i.origin).catch((e) => setNotice(errText(e)))}>Log in…</button>
-                    )}
-                    <button onClick={() => retry(i.id)}>Retry</button>
-                  </div>
-                )}
-              </div>
-              <button onClick={(e) => { e.stopPropagation(); setState((s) => ({ ...s, items: s.items.filter((x) => x.id !== i.id) })); }}>✕</button>
+        <ol aria-label="Videos in playlist">
+          {visible.length === 0 && (
+            <li className="emptyrow">
+              <b>Your playlist is empty</b>
+              Drop a link or file anywhere. Auto-pull starts from the last video you add.
             </li>
-          ))}
+          )}
+          {visible.map((i) => {
+            const adult = i.rating === "adult";
+            const isCurrent = i.id === state.currentId;
+            const hint = i.error ? errorHint(i.error, { host: hostOf(i.origin), cookieBrowser: state.settings.cookieBrowser }) : undefined;
+            return (
+              <li
+                key={i.id}
+                draggable
+                className={`${i.status} ${isCurrent ? "current" : ""} ${i.id === dragId ? "dragged" : ""} ${dropAt?.id === i.id ? (dropAt.after ? "drop-after" : "drop-before") : ""}`}
+                onClick={() => play(i.id)}
+                onMouseEnter={() => {
+                  window.clearTimeout(hoverTimer.current);
+                  hoverTimer.current = window.setTimeout(() => prefetch(i), 250);
+                }}
+                onMouseLeave={() => window.clearTimeout(hoverTimer.current)}
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(ITEM_DRAG_TYPE, i.id);
+                  e.dataTransfer.effectAllowed = "move";
+                  setDragId(i.id);
+                }}
+                onDragOver={(e) => {
+                  if (!isItemDrag(e.dataTransfer)) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  const r = e.currentTarget.getBoundingClientRect();
+                  const after = e.clientY > r.top + r.height / 2;
+                  setDropAt((d) => (d?.id === i.id && d.after === after ? d : { id: i.id, after }));
+                }}
+                onDrop={(e) => {
+                  if (!isItemDrag(e.dataTransfer)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const id = e.dataTransfer.getData(ITEM_DRAG_TYPE);
+                  const after = dropAt?.id === i.id ? dropAt.after : false;
+                  setState((s) => ({ ...s, items: moveItem(s.items, id, i.id, after) }));
+                  setDragId(undefined);
+                  setDropAt(undefined);
+                }}
+                onDragEnd={() => {
+                  setDragId(undefined);
+                  setDropAt(undefined);
+                }}
+              >
+                <span className="grip" aria-hidden="true">⋮⋮</span>
+                <div className={`thumb ${adult ? "blur" : ""}`}>
+                  {i.thumb && <img src={i.thumb} alt="" draggable={false} />}
+                  {adult && <span className="tag18">18+</span>}
+                  {isCurrent && src && !loading && <span className="eq" aria-hidden="true"><i /><i /><i /></span>}
+                </div>
+                <div className="info">
+                  <div className="title">{i.title}</div>
+                  <div className="why">
+                    <span>{i.provider ?? hostOf(i.origin)}</span>
+                    {i.why && <><span aria-hidden="true">·</span><span>because of <b>{i.why}</b></span></>}
+                    {i.id === seedId && <span className="seed">next seed</span>}
+                    {loading?.id === i.id ? <span>loading…</span> : (i.status === "played" || i.status === "skipped") && <span>{i.status}</span>}
+                  </div>
+                  {i.error && <div className="err">{i.error}</div>}
+                  {hint && <div className="hint">{hint}</div>}
+                  {i.error && i.kind === "page" && (
+                    <div className="actions" onClick={(e) => e.stopPropagation()}>
+                      {["auth", "noformats"].includes(classifyError(i.error)) && (
+                        <button onClick={() => openExternal(i.origin).catch((e) => setNotice(errText(e)))}>Log in…</button>
+                      )}
+                      <button onClick={() => retry(i.id)}>Retry</button>
+                    </div>
+                  )}
+                </div>
+                <span className="dur">{fmtDur(i.duration)}</span>
+                <button className="ghost x" aria-label={`Remove ${i.title}`} onClick={(e) => { e.stopPropagation(); setState((s) => ({ ...s, items: s.items.filter((x) => x.id !== i.id) })); }}>✕</button>
+              </li>
+            );
+          })}
         </ol>
         {hidden > 0 && <p className="hint">{hidden} adult item{hidden > 1 ? "s" : ""} hidden.</p>}
+        <div className="pull">
+          <div className="pulltop">
+            <b>Auto-pull</b>
+            <span className={`pill ${state.settings.autoPull ? "on" : ""}`}>{state.settings.autoPull ? "On" : "Off"}</span>
+            <span className="spacer" />
+            <button className="primary" disabled={pullBusy || searching} onClick={() => pull()}>{pullBusy ? "Searching…" : "Pull more now"}</button>
+          </div>
+          {seedItem ? (
+            <p>
+              When the list runs out, it searches {seedPool.length ? seedPool.map((p, k) => <span key={p.id}>{k > 0 && " and "}<b>{p.name}</b></span>) : <b>no sources</b>} for videos like <b>“{seedItem.title}”</b>
+              {(state.settings.pinnedTerms ?? []).length > 0 && <>, starting with your pinned terms ({(state.settings.pinnedTerms ?? []).join(", ")})</>}.
+            </p>
+          ) : (
+            <p className="dim">
+              {!state.settings.adultEnabled && state.providers.some((p) => p.enabled && p.adult)
+                ? "Adult content is off, so adult items are hidden and auto-pull has no seed. Turn it on above, or add a video from another source."
+                : "Add a video with a real title, or pin a search term, and auto-pull will start from it."}
+            </p>
+          )}
+          {seedItem && seedPool.length === 0 && <div className="notice-warn" role="alert">{noProviders(state.providers, state.settings)}</div>}
+          {lastPull && (
+            <div className="res" aria-live="polite">
+              {lastPull.map((r) => (
+                <span key={r.name} className="pill"><span className={`dot ${r.n ? "" : "warn"}`} />{r.name}: {r.n ? `${r.n} found` : "nothing new"}</span>
+              ))}
+            </div>
+          )}
+        </div>
       </aside>
       {dragging && <div className="overlay">Drop to add to playlist</div>}
     </div>
