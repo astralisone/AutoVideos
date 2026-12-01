@@ -111,7 +111,7 @@ p.hint { padding:6px 14px; margin:0; }
 .pulltop { display:flex; gap:10px; align-items:center; } .pulltop b { font:600 14px var(--display); }
 .pull p { margin:0; font-size:13px; }
 .pill { display:inline-flex; align-items:center; gap:6px; padding:2px 9px; border-radius:20px; border:1px solid var(--line); font-size:12px; background:var(--panel); }
-.pill.on { background:var(--accent-soft); border-color:transparent; color:var(--accent); }
+.pill.on { background:var(--accent-soft); border-color:var(--accent); color:var(--fg); }
 .res { display:flex; gap:8px; flex-wrap:wrap; }
 .dot { width:7px; height:7px; border-radius:50%; background:var(--ok); } .dot.warn { background:var(--warn); }
 .notice-warn { padding:8px 10px; border-radius:8px; background:var(--warn-bg); color:var(--warn); font-size:12px; }

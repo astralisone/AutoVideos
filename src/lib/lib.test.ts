@@ -4,6 +4,7 @@ import { classifyError, errorHint, healthWarning, hostOf } from "./hints";
 import { BUILTIN_PROVIDERS, DEFAULT_SETTINGS, isAdultItem, mergeProviders, migrateProviders, STATE_VERSION } from "./providers";
 import { decodeShare, encodeShare, isShareLink, SHARE_PREFIX } from "./share";
 import { isItemDrag, ITEM_DRAG_TYPE, moveItem } from "./reorder";
+import { countByProvider, planSeeds, PINNED_LABEL } from "./plan";
 import { seedQueries, termQueries } from "./smart";
 import type { Item } from "./types";
 
@@ -172,5 +173,32 @@ describe("termQueries", () => {
   it("tries all pinned terms together, then each alone", () => {
     expect(termQueries(["Street Food", " osaka ", "osaka"])).toEqual(["street food osaka", "street food", "osaka"]);
     expect(termQueries(["", "  "])).toEqual([]);
+  });
+});
+
+describe("planSeeds", () => {
+  const on = { ...DEFAULT_SETTINGS, adultEnabled: true };
+  const adultItem = item({ id: "a", title: "Warehouse sessions part three", provider: "xnxx" });
+  it("puts pinned terms first, across every active source", () => {
+    const { seeds, active } = planSeeds([adultItem], BUILTIN_PROVIDERS, { ...on, pinnedTerms: ["warehouse"] });
+    expect(seeds[0].label).toBe(PINNED_LABEL);
+    expect(seeds[0].pool).toEqual(active);
+    expect(seeds[1].item?.id).toBe("a");
+  });
+  it("keeps an adult seed to adult sources only", () => {
+    const { seeds } = planSeeds([adultItem], BUILTIN_PROVIDERS.map((p) => ({ ...p, enabled: true })), on);
+    expect(seeds[0].pool.every((p) => p.adult)).toBe(true);
+  });
+  it("drops an adult-provider item rated sfw when adult mode is off", () => {
+    const { seeds } = planSeeds([adultItem], BUILTIN_PROVIDERS, { ...DEFAULT_SETTINGS, adultEnabled: false });
+    expect(seeds.find((s) => s.item)).toBeUndefined();
+  });
+});
+
+describe("countByProvider", () => {
+  it("matches items to providers by id and reports the display name", () => {
+    const pool = BUILTIN_PROVIDERS.filter((p) => p.id === "tranny-one" || p.id === "xnxx");
+    const fresh = [item({ provider: "xnxx" }), item({ provider: "xnxx" }), item({ provider: "tranny-one" })];
+    expect(countByProvider(fresh, pool)).toEqual([{ name: "tranny.one", n: 1 }, { name: "XNXX", n: 2 }]);
   });
 });

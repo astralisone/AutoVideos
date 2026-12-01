@@ -4,7 +4,8 @@ import { Player } from "./Player";
 import { classifyError, errorHint, healthWarning, hostOf } from "./lib/hints";
 import { parseDrop, titleFromOrigin, type Dropped } from "./lib/ingest";
 import { ITEM_DRAG_TYPE, isItemDrag, moveItem } from "./lib/reorder";
-import { seedQueries, sha256, termQueries } from "./lib/smart";
+import { PINNED_LABEL, countByProvider, planSeeds } from "./lib/plan";
+import { sha256 } from "./lib/smart";
 import { BUILTIN_PROVIDERS, DEFAULT_SETTINGS, STATE_VERSION, isAdultItem, migrateProviders } from "./lib/providers";
 import { decodeShare, encodeShare, isShareLink } from "./lib/share";
 import type { AppState, Candidate, Item, Provider, SavedPlaylist, Settings } from "./lib/types";
@@ -223,19 +224,10 @@ export function App() {
   const pull = useCallback(async () => {
     const { items, providers, settings } = stateRef.current;
     if (pulling.current) return 0;
-    const active = providers.filter((p) => p.enabled && (settings.adultEnabled || !p.adult));
+    const { active, seeds } = planSeeds(items, providers, settings);
     if (active.length === 0) {
       setNotice(noProviders(providers, settings));
       return 0;
-    }
-    // Pinned terms first (any source), then the last videos in the list with a good title.
-    // Never cross the streams: an adult seed searches adult providers only, everything else the rest.
-    const pinned = settings.pinnedTerms ?? [];
-    const seeds: { label: string; queries: string[]; pool: Provider[]; adult?: boolean }[] = [];
-    if (pinned.length) seeds.push({ label: "your search terms", queries: termQueries(pinned), pool: active });
-    for (const sd of seedQueries(items.filter((i) => settings.adultEnabled || !isAdultItem(i, providers)))) {
-      const adult = isAdultItem(sd.item, providers);
-      seeds.push({ label: sd.item.title, queries: sd.queries, pool: active.filter((p) => p.adult === adult), adult });
     }
     if (seeds.length === 0) {
       setNotice("Add a search term (or a video with a real title) for auto-pull to learn from.");
@@ -245,7 +237,7 @@ export function App() {
     setPullBusy(true);
     setLastPull(undefined);
     const known = new Set(items.map((i) => urlKey(i.origin)));
-    const name = (l: string) => (l === "your search terms" ? "your terms" : `"${l}"`);
+    const name = (l: string) => (l === PINNED_LABEL ? "your terms" : `"${l}"`);
     try {
       const problems: string[] = [];
       for (const seed of seeds) {
@@ -257,10 +249,10 @@ export function App() {
           setNotice(`Searching "${query}" (from ${name(seed.label)})…`);
           const { candidates, warnings } = await discover(query, seed.pool, settings.pullBatch, settings.cookieBrowser);
           problems.push(...warnings);
-          const why = seed.label === "your search terms" ? `pinned: ${query}` : seed.label;
+          const why = seed.label === PINNED_LABEL ? `pinned: ${query}` : seed.label;
           const fresh = toItems(candidates, known, settings.adultEnabled, true, why);
           if (fresh.length) {
-            setLastPull(seed.pool.map((p) => ({ name: p.name, n: fresh.filter((f) => f.provider === p.name).length })));
+            setLastPull(countByProvider(fresh, seed.pool));
             setState((s) => ({ ...s, items: [...s.items, ...fresh] }));
             setNotice(
               `Auto-queued ${fresh.length} like ${name(seed.label)} (searched "${query}").${problems.length ? ` Skipped: ${[...new Set(problems)].join("; ")}` : ""}`,
@@ -475,12 +467,15 @@ export function App() {
   const visible = state.items.filter((i) => state.settings.adultEnabled || i.rating !== "adult");
   const hidden = state.items.length - visible.length;
   // Same rule pull() uses: the last good-titled video seeds the next search, within its own kind of source.
-  const seedItem = seedQueries(visible, 1)[0]?.item;
+  const plan = planSeeds(state.items, state.providers, state.settings);
+  const pinnedSeed = plan.seeds.find((s) => !s.item);
+  const videoSeed = plan.seeds.find((s) => s.item);
+  const seedItem = videoSeed?.item;
   const seedId = seedItem?.id;
-  const seedAdult = seedItem ? isAdultItem(seedItem, state.providers) : false;
-  const seedPool = state.providers.filter(
-    (p) => p.enabled && (state.settings.adultEnabled || !p.adult) && (!seedItem || p.adult === seedAdult),
-  );
+  const seedPool = videoSeed?.pool ?? [];
+  const sourceNames = (ps: Provider[]) =>
+    ps.length ? ps.map((p, k) => <span key={p.id}>{k > 0 && " and "}<b>{p.name}</b></span>) : <b>no sources</b>;
+  const providerName = (id?: string) => state.providers.find((p) => p.id === id)?.name;
 
   return (
     <div
@@ -696,7 +691,7 @@ export function App() {
                 <div className="info">
                   <div className="title">{i.title}</div>
                   <div className="why">
-                    <span>{i.provider ?? hostOf(i.origin)}</span>
+                    <span>{providerName(i.provider) ?? hostOf(i.origin)}</span>
                     {i.why && <><span aria-hidden="true">·</span><span>because of <b>{i.why}</b></span></>}
                     {i.id === seedId && <span className="seed">next seed</span>}
                     {loading?.id === i.id ? <span>loading…</span> : (i.status === "played" || i.status === "skipped") && <span>{i.status}</span>}
@@ -726,10 +721,12 @@ export function App() {
             <span className="spacer" />
             <button className="primary" disabled={pullBusy || searching} onClick={() => pull()}>{pullBusy ? "Searching…" : "Pull more now"}</button>
           </div>
-          {seedItem ? (
+          {pinnedSeed || seedItem ? (
             <p>
-              When the list runs out, it searches {seedPool.length ? seedPool.map((p, k) => <span key={p.id}>{k > 0 && " and "}<b>{p.name}</b></span>) : <b>no sources</b>} for videos like <b>“{seedItem.title}”</b>
-              {(state.settings.pinnedTerms ?? []).length > 0 && <>, starting with your pinned terms ({(state.settings.pinnedTerms ?? []).join(", ")})</>}.
+              When the list runs out, it searches
+              {pinnedSeed && <> {sourceNames(pinnedSeed.pool)} for your pinned terms ({(state.settings.pinnedTerms ?? []).join(", ")})</>}
+              {pinnedSeed && seedItem && ", then"}
+              {seedItem && <> {sourceNames(seedPool)} for videos like <b>“{seedItem.title}”</b></>}.
             </p>
           ) : (
             <p className="dim">
@@ -738,7 +735,7 @@ export function App() {
                 : "Add a video with a real title, or pin a search term, and auto-pull will start from it."}
             </p>
           )}
-          {seedItem && seedPool.length === 0 && <div className="notice-warn" role="alert">{noProviders(state.providers, state.settings)}</div>}
+          {(pinnedSeed ? pinnedSeed.pool.length === 0 : seedItem && seedPool.length === 0) && <div className="notice-warn" role="alert">{noProviders(state.providers, state.settings)}</div>}
           {lastPull && (
             <div className="res" aria-live="polite">
               {lastPull.map((r) => (
