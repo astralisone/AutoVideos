@@ -3,3 +3,10 @@ dist
 src-tauri/target
 src-tauri/gen
 *.tsbuildinfo
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/*.pkg.tar.zst
+packaging/arch/*.deb
+sidecar/bin/*
+!sidecar/bin/.gitkeep
+.sidecar-build/

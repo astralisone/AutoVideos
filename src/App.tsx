@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { checkYtdlp, discover, fileSrc, loadState, openExternal, resolveUrl, saveState } from "./lib/api";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { checkYtdlp, discover, fileSrc, loadState, openExternal, resolveUrl, saveState, updateYtdlp } from "./lib/api";
 import { Player } from "./Player";
 import { classifyError, errorHint, healthWarning, hostOf } from "./lib/hints";
 import { parseDrop, titleFromOrigin, type Dropped } from "./lib/ingest";
@@ -53,6 +55,14 @@ const STREAM_TTL_MS = 8 * 60_000;
 const uid = () => crypto.randomUUID();
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** The single marker for adult content (design system: RestrictedBadge, Noir wording). */
+const RestrictedTag = () => (
+  <span className="restricted-tag" role="img" aria-label="Restricted, adult content">
+    <svg viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 5V3.6a3 3 0 0 1 6 0V5h.5c.3 0 .5.2.5.5v5c0 .3-.2.5-.5.5h-7a.5.5 0 0 1-.5-.5v-5c0-.3.2-.5.5-.5H3Zm1.4 0h3.2V3.6a1.6 1.6 0 0 0-3.2 0V5Z" /></svg>
+    Private
+  </span>
+);
+
 export function App() {
   const [state, setState] = useState<AppState>(DEFAULT_STATE);
   const [loaded, setLoaded] = useState(false);
@@ -61,6 +71,7 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   const [dragId, setDragId] = useState<string>();
   const [dropAt, setDropAt] = useState<{ id: string; after: boolean }>();
+  const [full, setFull] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showPlaylists, setShowPlaylists] = useState(false);
   const [searchText, setSearchText] = useState("");
@@ -95,6 +106,14 @@ export function App() {
       )
       .catch((e) => setNotice(`Load failed: ${errText(e)}`))
       .finally(() => setLoaded(true));
+  }, []);
+  // The page sniffer installs a browser the first time it needs one; show that, and any failure, as it happens.
+  useEffect(() => {
+    const un = listen<{ state: string; message: string }>("browser-install", (e) => {
+      if (e.payload.state === "ready") return;
+      setNotice(e.payload.message);
+    });
+    return () => void un.then((f) => f()).catch(() => {});
   }, []);
   const [health, setHealth] = useState<string>();
   useEffect(() => {
@@ -362,6 +381,25 @@ export function App() {
 
   const current = state.items.find((i) => i.id === state.currentId);
 
+  /** Fullscreen is the app window, not the <video> element: element fullscreen leaves this webview's video paused. */
+  const setFullscreen = useCallback(async (on: boolean) => {
+    try {
+      await getCurrentWindow().setFullscreen(on);
+      setFull(on);
+    } catch (e) {
+      setNotice(`Full screen failed: ${errText(e)}`);
+    }
+  }, []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLElement && e.target.closest("input,textarea,select")) return;
+      if (e.key === "f" || e.key === "F") void setFullscreen(!full);
+      else if (e.key === "Escape" && full) void setFullscreen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [full, setFullscreen]);
+
   // Drag & drop: URLs, files, video elements, links.
   const copyText = async (text: string, what: string) => {
     try {
@@ -479,7 +517,7 @@ export function App() {
 
   return (
     <div
-      className={`app ${dragging ? "dragging" : ""}`}
+      className={`app ${dragging ? "dragging" : ""} ${full ? "full" : ""}`}
       onDragOver={(e) => {
         if (isItemDrag(e.dataTransfer)) return;
         e.preventDefault();
@@ -489,7 +527,7 @@ export function App() {
       onDrop={onDrop}
     >
       <main className="stage">
-        <div className="viewport">
+        <div className="viewport" onDoubleClick={(e) => { e.preventDefault(); void setFullscreen(!full); }}>
           {src ? (
             <Player
               key={src}
@@ -521,6 +559,7 @@ export function App() {
         <div className="bar">
           <strong>{current?.title ?? "Nothing playing"}</strong>
           {current && <button onClick={() => advance(current.id, "skipped")}>Skip</button>}
+          <button onClick={() => void setFullscreen(!full)} title="Full screen (F)">{full ? "Exit full screen" : "Full screen"}</button>
         </div>
         {health && <div className="warn">{health}</div>}
         {notice && <div className="notice" onClick={() => setNotice(undefined)}>{notice}</div>}
@@ -537,9 +576,9 @@ export function App() {
           <button className="ghost" title="Settings" aria-label="Settings" onClick={() => setShowSettings((v) => !v)}>Settings</button>
         </header>
         <div className="toggles">
-          <label className="switch">
+          <label className="switch restricted">
             <input type="checkbox" checked={state.settings.adultEnabled} onChange={toggleAdult} />
-            <span>Adult content 18+</span>
+            <span>Adult content</span>
           </label>
           <label className="switch">
             <input type="checkbox" checked={state.settings.autoPull} onChange={(e) => setState((s) => ({ ...s, settings: { ...s.settings, autoPull: e.target.checked } }))} />
@@ -564,7 +603,7 @@ export function App() {
             {state.providers.map((p) => {
               const blocked = p.adult && !state.settings.adultEnabled;
               return (
-                <label key={p.id} className={`src ${p.enabled && !blocked ? "on" : ""}`} title={blocked ? "Turn on Adult content to use this source" : undefined}>
+                <label key={p.id} className={`src ${p.enabled && !blocked ? "on" : ""} ${blocked ? "locked" : ""}`} title={blocked ? "Turn on Adult content to use this source" : undefined}>
                   <input
                     type="checkbox"
                     checked={p.enabled}
@@ -572,7 +611,7 @@ export function App() {
                     onChange={(e) => setState((s) => ({ ...s, providers: s.providers.map((x) => (x.id === p.id ? { ...x, enabled: e.target.checked } : x)) }))}
                   />
                   <span className="nm">{p.name}</span>
-                  {p.adult && <span className="mono dim">18+</span>}
+                  {p.adult && <RestrictedTag />}
                 </label>
               );
             })}
@@ -629,6 +668,14 @@ export function App() {
                 ))}
               </select>
             </label>
+            <button
+              onClick={() => {
+                setNotice("Updating yt-dlp…");
+                updateYtdlp().then(setNotice, (e) => setNotice(errText(e)));
+              }}
+            >
+              Update yt-dlp
+            </button>
             <button onClick={setPin}>{state.settings.pinHash ? "Change/remove PIN" : "Set PIN"}</button>
           </section>
         )}
@@ -685,7 +732,7 @@ export function App() {
                 <span className="grip" aria-hidden="true">⋮⋮</span>
                 <div className={`thumb ${adult ? "blur" : ""}`}>
                   {i.thumb && <img src={i.thumb} alt="" draggable={false} />}
-                  {adult && <span className="tag18">18+</span>}
+                  {adult && <RestrictedTag />}
                   {isCurrent && src && !loading && <span className="eq" aria-hidden="true"><i /><i /><i /></span>}
                 </div>
                 <div className="info">

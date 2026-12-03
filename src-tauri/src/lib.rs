@@ -1,7 +1,54 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, path::PathBuf, process::Command};
-use tauri::Manager;
+use std::{fs, path::PathBuf, process::Command, sync::OnceLock};
+use tauri::{Emitter, Manager};
+
+mod browser;
+
+/// Where installed builds keep the helper scripts (the bundled resource dir), set once at startup.
+static SIDECAR_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// A helper script: from the installed bundle when present, else from the source tree (dev runs).
+fn sidecar(name: &str) -> PathBuf {
+    SIDECAR_DIR
+        .get()
+        .map(|d| d.join(name))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sidecar").join(name))
+}
+
+/// App data folder (state and the downloaded browser) and the app handle, set once at startup.
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
+}
+
+/// A helper program: the copy shipped with the app (sidecar/bin) when present, else the one on PATH.
+fn tool(name: &str) -> PathBuf {
+    let bundled = sidecar(&format!("bin/{}", exe_name(name)));
+    if bundled.is_file() { bundled } else { PathBuf::from(name) }
+}
+
+/// Command that never flashes a console window on Windows.
+fn cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
+
+/// Tell the UI what the browser installer is doing (shown as a notice).
+fn browser_event(state: &str, message: &str) {
+    if let Some(app) = APP.get() {
+        let _ = app.emit("browser-install", serde_json::json!({ "state": state, "message": message }));
+    }
+}
 
 #[derive(Serialize)]
 struct Resolved {
@@ -46,16 +93,22 @@ struct Discovered {
 /// List video links from a site's search page via sidecar/list.py (browser-impersonating fetch).
 fn scrape_listing(page: &str, pattern: &str, limit: u32, provider: &Provider) -> Result<Vec<Candidate>, String> {
     require_http(page)?;
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sidecar/list.py");
-    if !script.is_file() {
-        return Err(format!("listing script missing: {}", script.display()));
-    }
-    let out = Command::new("python3")
-        .arg("-I")
-        .arg(&script)
+    let bundled = tool("av-list");
+    let mut command = if bundled.is_file() {
+        cmd(&bundled)
+    } else {
+        let script = sidecar("list.py");
+        if !script.is_file() {
+            return Err(format!("listing script missing: {}", script.display()));
+        }
+        let mut c = cmd("python3");
+        c.arg("-I").arg(script);
+        c
+    };
+    let out = command
         .args([page, pattern, &limit.to_string()])
         .output()
-        .map_err(|e| format!("could not run python3: {e}"))?;
+        .map_err(|e| format!("could not run the listing helper: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -91,7 +144,7 @@ fn cookie_args(browser: Option<&str>) -> Result<Vec<String>, String> {
 /// Run yt-dlp and parse its JSON output; surfaces stderr verbatim on failure.
 /// `target` goes after `--` so a hostile URL can't be parsed as an option.
 fn ytdlp_json(opts: &[&str], target: &str, cookies_browser: Option<&str>) -> Result<Value, String> {
-    let out = Command::new("yt-dlp")
+    let out = cmd(tool("yt-dlp"))
         .args(["-J", "--no-warnings"])
         .args(cookie_args(cookies_browser)?)
         .args(opts)
@@ -138,26 +191,55 @@ fn require_http(url: &str) -> Result<(), String> {
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
     require_http(&url)?;
-    Command::new("xdg-open")
-        .arg(&url)
+    let mut c = if cfg!(target_os = "macos") {
+        cmd("open")
+    } else if cfg!(windows) {
+        let mut c = cmd("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        cmd("xdg-open")
+    };
+    c.arg(&url)
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("could not open browser (xdg-open): {e}"))
+        .map_err(|e| format!("could not open your browser: {e}"))
 }
 
 /// Fallback for pages yt-dlp can't extract: load the page in a headless browser exactly as a visitor
 /// would and take the media request its own player makes. It gets nothing the site withholds
 /// (login/age-gated pages never request a stream), so those still fail with the site's own message.
 fn sniff_stream(url: &str) -> Result<Resolved, String> {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sidecar/sniff.mjs");
-    if !script.is_file() {
-        return Err(format!("sniffer script missing: {}", script.display()));
-    }
-    let out = Command::new("node")
-        .arg(&script)
+    let data = DATA_DIR.get().ok_or("app data folder is not ready")?;
+    let browser = match browser::find(data) {
+        Some(b) => b,
+        None => {
+            browser_event("installing", "No Chrome, Chromium or Edge found. Installing a browser for the page sniffer…");
+            browser::install(data, &|m| browser_event("installing", m)).map_err(|e| {
+                let msg = format!("Could not install a browser for the page sniffer: {e}. Install Chrome, Chromium or Edge, then retry.");
+                browser_event("error", &msg);
+                msg
+            })?
+        }
+    };
+    browser_event("ready", "");
+    let bundled = tool("av-sniff");
+    let mut command = if bundled.is_file() {
+        cmd(&bundled)
+    } else {
+        let script = sidecar("sniff.mjs");
+        if !script.is_file() {
+            return Err(format!("sniffer script missing: {}", script.display()));
+        }
+        let mut c = cmd("node");
+        c.arg(script);
+        c
+    };
+    let out = command
+        .env("AV_BROWSER", &browser)
         .args([url, "25000"])
         .output()
-        .map_err(|e| format!("could not run node for the page sniffer: {e}"))?;
+        .map_err(|e| format!("could not run the page sniffer: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(match out.status.code() {
@@ -303,11 +385,23 @@ fn version_age_days(version: &str) -> Option<i64> {
     Some(now - days_from_civil(y, m, d))
 }
 
+/// Update the yt-dlp that ships with the app. A copy installed by a package manager updates through it.
+#[tauri::command]
+async fn update_ytdlp() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let out = cmd(tool("yt-dlp")).arg("-U").output().map_err(|e| format!("could not run yt-dlp: {e}"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if out.status.success() { Ok(text.trim().to_string()) } else { Err(format!("yt-dlp update failed: {}", text.trim())) }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn check_ytdlp() -> Result<YtdlpHealth, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let run = |args: &[&str]| {
-            Command::new("yt-dlp")
+            cmd(tool("yt-dlp"))
                 .args(args)
                 .output()
                 .map_err(|e| format!("could not run yt-dlp (is it installed?): {e}"))
@@ -349,7 +443,14 @@ fn save_state(app: tauri::AppHandle, state: Value) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![resolve_url, discover, check_ytdlp, open_external, load_state, save_state])
+        .setup(|app| {
+            let dir = app.path().resource_dir()?.join("sidecar");
+            let _ = SIDECAR_DIR.set(dir);
+            let _ = DATA_DIR.set(app.path().app_data_dir()?);
+            let _ = APP.set(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![resolve_url, discover, check_ytdlp, update_ytdlp, open_external, load_state, save_state])
         .run(tauri::generate_context!())
         .expect("error while running AutoVideos");
 }

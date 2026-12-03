@@ -60,6 +60,8 @@ export function Player({ src, onEnded, onMeta, onFail, onReady, onBuffering }: P
     <video
       ref={ref}
       controls
+      controlsList="nofullscreen"
+      disablePictureInPicture
       onEnded={onEnded}
       onCanPlay={onReady}
       onPlaying={onReady}

@@ -10,3 +10,4 @@ export const checkYtdlp = () => invoke<YtdlpHealth>("check_ytdlp");
 export const loadState = () => invoke<AppState | null>("load_state");
 export const saveState = (state: AppState) => invoke<void>("save_state", { state });
 export const fileSrc = (path: string) => convertFileSrc(path);
+export const updateYtdlp = () => invoke<string>("update_ytdlp");

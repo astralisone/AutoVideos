@@ -1,0 +1,22 @@
+# Maintainer: Astralis One
+# Repackages the deb that `bun run tauri build --bundles deb` produces. Copy that deb next to this file first.
+pkgname=autovideos
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A smart video playlist that fills itself from your sources"
+arch=(x86_64)
+url="https://github.com/astralisone/AutoVideos"
+license=(LicenseRef-proprietary)
+depends=(webkit2gtk-4.1 gtk3 gst-plugins-base gst-plugins-good gst-libav)
+optdepends=('chromium: used by the page sniffer; AutoVideos downloads its own browser if none is installed')
+options=(!strip !debug)
+source=("AutoVideos_${pkgver}_amd64.deb")
+noextract=("AutoVideos_${pkgver}_amd64.deb")
+sha256sums=(SKIP)
+
+package() {
+  cd "$srcdir"
+  bsdtar -xf "AutoVideos_${pkgver}_amd64.deb" data.tar.gz
+  bsdtar -xf data.tar.gz -C "$pkgdir"
+  chmod -R u+rwX,go+rX,go-w "$pkgdir"
+}

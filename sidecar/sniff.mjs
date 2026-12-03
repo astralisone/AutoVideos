@@ -14,10 +14,9 @@ const MEDIA_TYPE = /^(video\/|application\/(vnd\.apple\.mpegurl|x-mpegurl|dash\+
 const BAD = /(preview|thumb|sprite|trailer|\/ads?\/|doubleclick|storyboard)/i;
 
 
-const fs = await import("node:fs");
-const executablePath = ["/usr/bin/chromium", "/usr/bin/google-chrome-stable"].find((p) => fs.existsSync(p));
+const executablePath = process.env.AV_BROWSER;
 if (!executablePath) {
-  console.error("no Chromium/Chrome found at /usr/bin/chromium or /usr/bin/google-chrome-stable");
+  console.error("AV_BROWSER is not set; AutoVideos finds or installs a browser and passes its path here");
   process.exit(3);
 }
 
